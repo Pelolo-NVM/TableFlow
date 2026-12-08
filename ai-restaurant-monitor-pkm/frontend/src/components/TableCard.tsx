@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Sparkles, UserCheck, Users } from "lucide-react";
+import { Camera, CheckCircle2, Clock, Sparkles, UserCheck, Users } from "lucide-react";
 import { formatDuration, type TableState } from "../api/client";
 
 interface TableCardProps {
@@ -48,7 +48,7 @@ export function TableCard({
               {table.table_name}
             </h3>
             <p className="font-mono text-xs text-slate-400">
-              ID: {table.table_id} · Cap {table.capacity}
+              Global ID: {table.table_id} · Cap {table.capacity}
             </p>
           </div>
           <span
@@ -58,7 +58,21 @@ export function TableCard({
           </span>
         </div>
 
-        <dl className="mt-4 grid grid-cols-2 gap-2.5 text-xs">
+        {table.observed_by_cameras && table.observed_by_cameras.length > 0 && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <Camera className="h-3 w-3 text-slate-400" aria-hidden="true" />
+            {table.observed_by_cameras.map((cam) => (
+              <span
+                key={cam}
+                className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-sky-300 ring-1 ring-slate-700"
+              >
+                {cam}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <dl className="mt-3 grid grid-cols-2 gap-2.5 text-xs">
           <div className="rounded-lg bg-slate-950/80 p-2.5 ring-1 ring-slate-800">
             <dt className="flex items-center gap-1 text-slate-400">
               <Clock className="h-3.5 w-3.5 text-sky-400" aria-hidden="true" />

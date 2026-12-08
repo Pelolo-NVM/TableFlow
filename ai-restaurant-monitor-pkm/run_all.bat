@@ -24,6 +24,10 @@ if not exist "%FRONTEND_DIR%\node_modules" (
     popd
 )
 
+echo [0/2] Stopping any previous TableFlow instances on ports 8001 and 5174...
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8001 " ^| findstr "LISTENING"') do taskkill /F /PID %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":5174 " ^| findstr "LISTENING"') do taskkill /F /PID %%a >nul 2>&1
+
 echo [1/2] Starting FastAPI Backend on http://127.0.0.1:8001 ...
 start "TableFlow Backend (FastAPI :8001)" cmd /k "cd /d "%BACKEND_DIR%" && "%PY_EXE%" -m uvicorn app.main:app --host 127.0.0.1 --port 8001"
 

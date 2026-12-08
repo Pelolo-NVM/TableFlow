@@ -1,4 +1,4 @@
-"""Thread-safe background video/RTSP worker pipeline."""
+"""Decoupled multi-camera frame streaming & YOLO detection worker pipelines."""
 
 from __future__ import annotations
 
@@ -12,7 +12,12 @@ import numpy as np
 import supervision as sv
 
 from .annotator import FrameAnnotator
-from .config import PROCESS_EVERY_N_FRAMES, VIDEOS_DIR
+from .config import (
+    DEFAULT_CAMERAS,
+    PROCESS_EVERY_N_FRAMES,
+    STREAM_JPEG_QUALITY,
+    VIDEOS_DIR,
+)
 from .detector import PersonDetector
 from .logic import RestaurantLogic
 from .tracker import PersonTracker, TrackedPerson
@@ -54,7 +59,7 @@ def _build_placeholder_frame(message: str, subtext: str = "") -> np.ndarray:
     return frame
 
 
-def _encode_jpeg(frame: np.ndarray, quality: int = 82) -> bytes:
+def _encode_jpeg(frame: np.ndarray, quality: int = STREAM_JPEG_QUALITY) -> bytes:
     ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         return b""
@@ -62,20 +67,28 @@ def _encode_jpeg(frame: np.ndarray, quality: int = 82) -> bytes:
 
 
 class VideoPipeline:
-    """Background worker managing OpenCV capture, YOLO+ByteTrack, logic, and MJPEG frames."""
+    """Decoupled frame reader/encoder thread and async YOLO+ByteTrack detection thread."""
 
     def __init__(
         self,
         detector: PersonDetector,
         tracker: PersonTracker,
         logic: RestaurantLogic,
+        camera_id: str = "cam1",
+        label: str = "Perspective 1 (Main)",
     ) -> None:
         self.detector = detector
         self.tracker = tracker
         self.logic = logic
+        self.camera_id = camera_id
+        self.label = label
 
         self._lock = threading.RLock()
+        self._frame_ready = threading.Condition(self._lock)
         self._stop_event = threading.Event()
+        self._frame_thread: threading.Thread | None = None
+        self._detection_thread: threading.Thread | None = None
+        # Backward-compat alias checked by unit tests
         self._worker_thread: threading.Thread | None = None
 
         self.status: str = "stopped"  # running | paused | stopped | error
@@ -86,18 +99,20 @@ class VideoPipeline:
         self.error_message: str = ""
 
         self.fps: float = 0.0
+        self.detection_fps: float = 0.0
         self.frame_width: int = 1280
         self.frame_height: int = 720
 
         placeholder = _build_placeholder_frame(
-            "No Video Source Active",
-            "Select a sample .mp4 from backend/videos/ or enter an RTSP URL in the dashboard.",
+            f"{self.label}: Idle",
+            "Select a sample .mp4 or enter an RTSP URL to start this perspective.",
         )
         self._has_real_frame: bool = False
         self._latest_raw_frame: np.ndarray = placeholder.copy()
-        self._latest_raw_jpeg: bytes = _encode_jpeg(placeholder)
-        self._latest_annotated_jpeg: bytes = self._latest_raw_jpeg
-        self._last_tracked: sv.Detections = sv.Detections.empty()
+        self._frame_seq: int = 0
+        self._frame_ts: float = time.time()
+        self._jpeg_seq: int = 0
+        self._latest_annotated_jpeg: bytes = _encode_jpeg(placeholder)
 
     def _resolve_video_path(self, source: str) -> Path:
         candidate = Path(source)
@@ -119,8 +134,24 @@ class VideoPipeline:
                 return p
         return None
 
-    def _sample_frames_from_video(self, video_path: Path, count: int = 3) -> list[np.ndarray]:
-        cap = cv2.VideoCapture(str(video_path))
+    def sample_frames(self, count: int = 3) -> list[np.ndarray]:
+        """Sample frames from active stream or local video for table discovery/snapshot."""
+        with self._lock:
+            if self._has_real_frame and self._latest_raw_frame is not None:
+                return [self._latest_raw_frame.copy()]
+
+            target_video: Path | None = None
+            if self.source_type == "file" and self._resolved_source:
+                p = Path(self._resolved_source)
+                if p.exists():
+                    target_video = p
+            if target_video is None:
+                target_video = self._find_first_local_video()
+
+        if target_video is None:
+            return []
+
+        cap = cv2.VideoCapture(str(target_video))
         if not cap.isOpened():
             return []
         frames: list[np.ndarray] = []
@@ -135,37 +166,28 @@ class VideoPipeline:
                     frames.append(frame)
         finally:
             cap.release()
+
+        if frames:
+            with self._lock:
+                if not self._has_real_frame:
+                    first = frames[0]
+                    self._latest_raw_frame = first.copy()
+                    self._has_real_frame = True
+                    self.frame_height, self.frame_width = first.shape[:2]
         return frames
 
+    def get_detected_people_points(self) -> list[list[float]]:
+        """Detect normalized person centroids on the current camera frame for Table Setup."""
+        frames = self.sample_frames(count=1)
+        if not frames:
+            return []
+        return self.detector.detect_people_points(frames[0])
+
     def auto_detect_tables(self) -> dict[str, Any]:
-        """Run automatic table detection on active frame or first local video."""
-        with self._lock:
-            frames: list[np.ndarray] = []
-            if self._has_real_frame and self._latest_raw_frame is not None:
-                frames.append(self._latest_raw_frame.copy())
-
-            target_video: Path | None = None
-            if self.source_type == "file" and self._resolved_source:
-                p = Path(self._resolved_source)
-                if p.exists():
-                    target_video = p
-            if target_video is None:
-                target_video = self._find_first_local_video()
-
-            if target_video is not None:
-                sampled = self._sample_frames_from_video(target_video, count=3)
-                if sampled:
-                    if not self._has_real_frame:
-                        first = sampled[0]
-                        self._latest_raw_frame = first.copy()
-                        self._latest_raw_jpeg = _encode_jpeg(first, quality=85)
-                        self._has_real_frame = True
-                        self.frame_height, self.frame_width = first.shape[:2]
-                    frames.extend(sampled)
-
+        frames = self.sample_frames(count=3)
         if not frames:
             return {
-                "zones": self.logic.get_zones(),
+                "zones": self.logic.get_zones(camera_id=self.camera_id),
                 "detected_count": 0,
                 "message": "No active frame or video found in backend/videos/ for auto-detection.",
             }
@@ -173,17 +195,46 @@ class VideoPipeline:
         detected = self.detector.detect_table_zones(frames)
         if not detected:
             return {
-                "zones": self.logic.get_zones(),
+                "zones": self.logic.get_zones(camera_id=self.camera_id),
                 "detected_count": 0,
                 "message": "No dining tables or chair groups detected automatically. Please draw table zones manually.",
             }
 
-        saved = self.logic.save_zones_to_disk(detected)
+        persp = self.logic.perspectives.get(self.camera_id)
+        if persp is not None and persp.homography is not None and len(self.logic.tables) > 0:
+            aligned_zones: list[dict[str, Any]] = []
+            used_ids: set[str] = set()
+            next_num = len(self.logic.tables) + 1
+            for z in detected:
+                match = self.logic.match_zone_to_master_table(self.camera_id, z["points"])
+                if match["matched"] and match["table_id"] not in used_ids:
+                    tid = match["table_id"]
+                    tname = match["table_name"]
+                else:
+                    tid = f"T{next_num}"
+                    while tid in self.logic.tables or tid in used_ids:
+                        next_num += 1
+                        tid = f"T{next_num}"
+                    tname = f"Table {next_num}"
+                used_ids.add(tid)
+                aligned_zones.append(
+                    {
+                        "id": tid,
+                        "name": tname,
+                        "kind": z.get("kind", "table"),
+                        "capacity": z.get("capacity", 4),
+                        "points": z["points"],
+                    }
+                )
+            saved = self.logic.save_zones_to_disk(aligned_zones, camera_id=self.camera_id)
+        else:
+            saved = self.logic.save_zones_to_disk(detected, camera_id=self.camera_id)
+
         self.refresh_paused_annotation()
         return {
             "zones": saved,
             "detected_count": len(saved),
-            "message": f"Automatically detected {len(saved)} table zone(s) and applied to CV logic.",
+            "message": f"[{self.camera_id}] Automatically detected {len(saved)} table zone(s).",
         }
 
     def start_source(
@@ -192,7 +243,6 @@ class VideoPipeline:
         source: str | None,
         loop: bool = True,
     ) -> dict[str, Any]:
-        """Stop any existing worker and start processing a new file or RTSP source."""
         if not source or not source.strip():
             raise ValueError("Video source cannot be empty.")
 
@@ -218,44 +268,55 @@ class VideoPipeline:
             self.status = "running"
             self.error_message = ""
             self.fps = 0.0
-            self._last_tracked = sv.Detections.empty()
+            self.detection_fps = 0.0
+            self._frame_seq = 0
             self.tracker.reset()
             self._stop_event.clear()
 
-            # Auto-detect tables on first start if zones.json is empty
-            if len(self.logic.tables) == 0 and source_type == "file":
-                sampled = self._sample_frames_from_video(Path(resolved), count=3)
+            persp = self.logic.perspectives.get(self.camera_id)
+            has_cam_zones = bool(persp and persp.zone_bindings)
+            if not has_cam_zones and len(self.logic.tables) == 0 and source_type == "file":
+                sampled = self.sample_frames(count=3)
                 if sampled:
                     detected = self.detector.detect_table_zones(sampled)
                     if detected:
-                        self.logic.save_zones_to_disk(detected)
+                        self.logic.save_zones_to_disk(detected, camera_id=self.camera_id)
 
-            self._worker_thread = threading.Thread(
-                target=self._run_loop,
+            self._frame_thread = threading.Thread(
+                target=self._frame_loop,
                 args=(resolved, source_type, display_name),
-                name="VideoPipelineWorker",
+                name=f"VideoFrameLoop-{self.camera_id}",
                 daemon=True,
             )
-            self._worker_thread.start()
+            self._detection_thread = threading.Thread(
+                target=self._detection_loop,
+                name=f"VideoDetectionLoop-{self.camera_id}",
+                daemon=True,
+            )
+            self._worker_thread = self._frame_thread
+            self._frame_thread.start()
+            self._detection_thread.start()
 
         return {
             "ok": True,
+            "camera_id": self.camera_id,
             "status": "running",
             "source_type": source_type,
             "source": display_name,
             "loop": self.loop,
-            "message": f"Started {source_type} stream: {display_name}",
+            "message": f"[{self.camera_id}] Started {source_type} stream: {display_name}",
         }
 
     def pause(self) -> dict[str, Any]:
         with self._lock:
             if self.status == "running":
                 self.status = "paused"
-                msg = "Pipeline paused."
+                msg = f"[{self.camera_id}] Pipeline paused."
             else:
-                msg = f"Pipeline is {self.status}."
+                msg = f"[{self.camera_id}] Pipeline is {self.status}."
             return {
                 "ok": True,
+                "camera_id": self.camera_id,
                 "status": self.status,
                 "source_type": self.source_type,
                 "source": self.source,
@@ -267,11 +328,12 @@ class VideoPipeline:
         with self._lock:
             if self.status == "paused":
                 self.status = "running"
-                msg = "Pipeline resumed."
+                msg = f"[{self.camera_id}] Pipeline resumed."
             else:
-                msg = f"Pipeline is {self.status}."
+                msg = f"[{self.camera_id}] Pipeline is {self.status}."
             return {
                 "ok": True,
+                "camera_id": self.camera_id,
                 "status": self.status,
                 "source_type": self.source_type,
                 "source": self.source,
@@ -280,53 +342,63 @@ class VideoPipeline:
             }
 
     def stop(self) -> dict[str, Any]:
-        """Stop the active worker thread and finalize all open occupancy sessions."""
+        """Stop both frame & detection daemon threads and finalize open sessions."""
         self._stop_event.set()
-        thread = self._worker_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=4.0)
+        with self._lock:
+            self._frame_ready.notify_all()
+            f_thread = self._frame_thread
+            d_thread = self._detection_thread
 
-        self.logic.finalize()
+        for t in (f_thread, d_thread):
+            if t is not None and t.is_alive():
+                t.join(timeout=4.0)
+
+        self.logic.finalize(camera_id=self.camera_id)
         self.tracker.reset()
 
         with self._lock:
+            self._frame_thread = None
+            self._detection_thread = None
             self._worker_thread = None
             self.status = "stopped"
             self.fps = 0.0
-            self._last_tracked = sv.Detections.empty()
+            self.detection_fps = 0.0
             self._has_real_frame = False
             placeholder = _build_placeholder_frame(
-                "Stream Stopped",
+                f"{self.label}: Stopped",
                 "Press Start in Live Monitor to begin monitoring.",
             )
             self._latest_raw_frame = placeholder.copy()
-            self._latest_raw_jpeg = _encode_jpeg(placeholder)
-            self._latest_annotated_jpeg = self._latest_raw_jpeg
+            self._latest_annotated_jpeg = _encode_jpeg(placeholder)
+            self._jpeg_seq += 1
 
         return {
             "ok": True,
+            "camera_id": self.camera_id,
             "status": "stopped",
             "source_type": self.source_type,
             "source": self.source,
             "loop": self.loop,
-            "message": "Pipeline stopped and active sessions finalized.",
+            "message": f"[{self.camera_id}] Pipeline stopped.",
         }
 
     def refresh_paused_annotation(self) -> None:
-        """Re-render latest frame with updated zones if pipeline is paused/stopped."""
         with self._lock:
             if not self._has_real_frame:
                 return
             frame = self._latest_raw_frame.copy()
-            render_data = self.logic.get_render_snapshot()
+            render_data = self.logic.get_render_snapshot(camera_id=self.camera_id)
             annotated = FrameAnnotator.annotate(
                 frame=frame,
                 render_data=render_data,
                 fps=self.fps,
                 device=self.detector.device,
-                source_label=self.source or "",
+                source_label=f"{self.camera_id.upper()} | {self.source or ''}",
             )
-            self._latest_annotated_jpeg = _encode_jpeg(annotated)
+            encoded = _encode_jpeg(annotated)
+            if encoded:
+                self._latest_annotated_jpeg = encoded
+                self._jpeg_seq += 1
 
     def _open_capture(self, resolved_source: str, source_type: str) -> cv2.VideoCapture:
         cap = cv2.VideoCapture(resolved_source)
@@ -334,31 +406,37 @@ class VideoPipeline:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
 
-    def _run_loop(self, resolved_source: str, source_type: str, display_name: str) -> None:
+    def _frame_loop(
+        self,
+        resolved_source: str,
+        source_type: str,
+        display_name: str,
+    ) -> None:
+        """Read video frames at native FPS, render latest annotations, and notify detector."""
         cap = self._open_capture(resolved_source, source_type)
         if not cap.isOpened():
             with self._lock:
                 self.status = "error"
                 self.error_message = f"Failed to open video source: {display_name}"
                 err_frame = _build_placeholder_frame(
-                    "Unable to Open Video Source",
+                    f"{self.label}: Source Error",
                     display_name,
                 )
                 self._latest_raw_frame = err_frame.copy()
-                self._latest_raw_jpeg = _encode_jpeg(err_frame)
-                self._latest_annotated_jpeg = self._latest_raw_jpeg
+                self._latest_annotated_jpeg = _encode_jpeg(err_frame)
+                self._jpeg_seq += 1
+                self._frame_ready.notify_all()
             return
 
         source_fps = cap.get(cv2.CAP_PROP_FPS)
         eff_fps = source_fps if source_fps and 1.0 <= source_fps <= 120.0 else 25.0
         target_frame_interval = 1.0 / eff_fps
 
-        # Anchor monotonic video clock to epoch time so file playback timing matches real video seconds
         session_epoch = time.time()
         video_elapsed = 0.0
-        frame_index = 0
         ema_fps = 0.0
-        last_tick = time.perf_counter()
+        last_tick: float | None = None
+        next_deadline: float | None = None
 
         try:
             while not self._stop_event.is_set():
@@ -367,18 +445,16 @@ class VideoPipeline:
 
                 if paused:
                     time.sleep(0.05)
-                    last_tick = time.perf_counter()
+                    last_tick = None
+                    next_deadline = None
                     continue
 
-                loop_start = time.perf_counter()
                 ok, frame = cap.read()
 
                 if not ok or frame is None:
                     if source_type == "file" and self.loop:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         self.tracker.reset()
-                        self._last_tracked = sv.Detections.empty()
-                        frame_index = 0
                         time.sleep(0.02)
                         continue
                     elif source_type == "rtsp":
@@ -389,32 +465,17 @@ class VideoPipeline:
                         cap = self._open_capture(resolved_source, source_type)
                         continue
                     else:
-                        self.logic.finalize(now_ts=session_epoch + video_elapsed)
+                        self._stop_event.set()
                         with self._lock:
+                            self._frame_ready.notify_all()
                             self.status = "stopped"
+                        self.logic.finalize(
+                            now_ts=session_epoch + video_elapsed,
+                            camera_id=self.camera_id,
+                        )
                         break
 
                 h, w = frame.shape[:2]
-
-                # Auto-detect tables on first RTSP frame if zones are still empty
-                if frame_index == 0 and len(self.logic.tables) == 0:
-                    detected = self.detector.detect_table_zones([frame])
-                    if detected:
-                        self.logic.save_zones_to_disk(detected)
-
-                if frame_index % PROCESS_EVERY_N_FRAMES == 0:
-                    detections = self.detector.detect(frame)
-                    tracked = self.tracker.update(detections)
-                    self._last_tracked = tracked
-                else:
-                    tracked = self._last_tracked
-
-                tracked_persons: list[TrackedPerson] = PersonTracker.extract_tracked_persons(
-                    tracked=tracked,
-                    frame_width=w,
-                    frame_height=h,
-                )
-
                 current_ts = (
                     (session_epoch + video_elapsed)
                     if source_type == "file"
@@ -422,52 +483,116 @@ class VideoPipeline:
                 )
                 video_elapsed += target_frame_interval
 
-                # ALWAYS call logic.update() even when tracked_persons is empty (Section 5C)
-                self.logic.update(
-                    tracked_persons,
-                    frame_width=w,
-                    frame_height=h,
-                    now_ts=current_ts,
-                )
+                with self._lock:
+                    self.frame_width = w
+                    self.frame_height = h
+                    self._has_real_frame = True
+                    self._latest_raw_frame = frame
+                    self._frame_ts = current_ts
+                    self._frame_seq += 1
+                    self._frame_ready.notify_all()
 
                 now_perf = time.perf_counter()
-                dt = max(1e-4, now_perf - last_tick)
+                if last_tick is not None:
+                    dt = max(1e-4, now_perf - last_tick)
+                    inst_fps = 1.0 / dt
+                    ema_fps = (
+                        inst_fps
+                        if ema_fps == 0.0
+                        else (0.70 * ema_fps + 0.30 * inst_fps)
+                    )
                 last_tick = now_perf
-                inst_fps = 1.0 / dt
-                ema_fps = inst_fps if ema_fps == 0.0 else (0.85 * ema_fps + 0.15 * inst_fps)
 
-                render_data = self.logic.get_render_snapshot(now_ts=current_ts)
+                render_data = self.logic.get_render_snapshot(
+                    now_ts=current_ts, camera_id=self.camera_id
+                )
                 annotated = FrameAnnotator.annotate(
                     frame=frame,
                     render_data=render_data,
                     fps=ema_fps,
                     device=self.detector.device,
-                    source_label=display_name,
+                    source_label=f"{self.camera_id.upper()} | {display_name}",
                 )
-
-                raw_jpeg = _encode_jpeg(frame, quality=85)
-                ann_jpeg = _encode_jpeg(annotated, quality=80)
+                ann_jpeg = _encode_jpeg(annotated, quality=STREAM_JPEG_QUALITY)
 
                 with self._lock:
-                    self.frame_width = w
-                    self.frame_height = h
                     self.fps = round(ema_fps, 1)
-                    self._has_real_frame = True
-                    self._latest_raw_frame = frame
-                    if raw_jpeg:
-                        self._latest_raw_jpeg = raw_jpeg
                     if ann_jpeg:
                         self._latest_annotated_jpeg = ann_jpeg
-
-                frame_index += 1
+                        self._jpeg_seq += 1
 
                 if source_type == "file":
-                    elapsed = time.perf_counter() - loop_start
-                    sleep_for = target_frame_interval - elapsed
-                    if sleep_for > 0.001:
+                    now_done = time.perf_counter()
+                    if next_deadline is None or (now_done - next_deadline) > 0.25:
+                        next_deadline = now_done + target_frame_interval
+                    else:
+                        next_deadline += target_frame_interval
+                    sleep_for = next_deadline - now_done
+                    if sleep_for > 0.002:
                         time.sleep(sleep_for)
         finally:
             cap.release()
+
+    def _detection_loop(self) -> None:
+        """Consume newest frames asynchronously for YOLO + ByteTrack + DFSM logic."""
+        seen_seq = 0
+        frames_waiting = 0
+        ema_det_fps = 0.0
+        last_det_tick = time.perf_counter()
+
+        while not self._stop_event.is_set():
+            with self._frame_ready:
+                self._frame_ready.wait_for(
+                    lambda: self._frame_seq != seen_seq or self._stop_event.is_set(),
+                    timeout=0.5,
+                )
+                if self._stop_event.is_set() or self._frame_seq == seen_seq:
+                    continue
+                frames_waiting += self._frame_seq - seen_seq
+                seen_seq = self._frame_seq
+                if frames_waiting < PROCESS_EVERY_N_FRAMES:
+                    continue
+                frames_waiting = 0
+                frame = self._latest_raw_frame
+                frame_ts = self._frame_ts
+                w = self.frame_width
+                h = self.frame_height
+
+            if len(self.logic.tables) == 0:
+                detected = self.detector.detect_table_zones([frame])
+                if detected:
+                    self.logic.save_zones_to_disk(detected, camera_id=self.camera_id)
+
+            detections = self.detector.detect(frame)
+            tracked = self.tracker.update(detections)
+            tracked_persons: list[TrackedPerson] = PersonTracker.extract_tracked_persons(
+                tracked=tracked,
+                frame_width=w,
+                frame_height=h,
+            )
+
+            self.logic.update(
+                tracked_persons,
+                frame_width=w,
+                frame_height=h,
+                now_ts=frame_ts,
+                camera_id=self.camera_id,
+            )
+
+            now_perf = time.perf_counter()
+            dt = max(1e-4, now_perf - last_det_tick)
+            last_det_tick = now_perf
+            inst_det = 1.0 / dt
+            ema_det_fps = (
+                inst_det if ema_det_fps == 0.0 else (0.85 * ema_det_fps + 0.15 * inst_det)
+            )
+            with self._lock:
+                self.detection_fps = round(ema_det_fps, 1)
+
+    @property
+    def jpeg_seq(self) -> int:
+        with self._lock:
+            return self._jpeg_seq
 
     def get_annotated_jpeg(self) -> bytes:
         with self._lock:
@@ -475,23 +600,17 @@ class VideoPipeline:
 
     def get_raw_jpeg(self) -> bytes:
         with self._lock:
-            if not self._has_real_frame:
-                first_video = self._find_first_local_video()
-                if first_video is not None:
-                    sampled = self._sample_frames_from_video(first_video, count=1)
-                    if sampled:
-                        frame = sampled[0]
-                        self._latest_raw_frame = frame.copy()
-                        self._latest_raw_jpeg = _encode_jpeg(frame, quality=85)
-                        self._has_real_frame = True
-                        self.frame_height, self.frame_width = frame.shape[:2]
-            return self._latest_raw_jpeg
+            if not self._has_real_frame and self.camera_id == "cam1":
+                self.sample_frames(count=1)
+            frame = self._latest_raw_frame.copy()
+        return _encode_jpeg(frame, quality=88)
 
-    def get_full_state(self) -> dict[str, Any]:
-        logic_state = self.logic.get_state()
+    def get_camera_runtime(self) -> dict[str, Any]:
+        persp = self.logic.perspectives.get(self.camera_id)
         with self._lock:
             return {
-                **logic_state,
+                "camera_id": self.camera_id,
+                "label": self.label,
                 "stream_status": self.status,
                 "source_type": self.source_type,
                 "source": self.source,
@@ -499,4 +618,113 @@ class VideoPipeline:
                 "fps": self.fps,
                 "frame_width": self.frame_width,
                 "frame_height": self.frame_height,
+                "calibrated": bool(persp and persp.homography is not None),
+                "zone_count": len(persp.zone_bindings) if persp else 0,
             }
+
+    def get_full_state(self) -> dict[str, Any]:
+        logic_state = self.logic.get_state()
+        cam_runtime = self.get_camera_runtime()
+        return {
+            **logic_state,
+            "stream_status": cam_runtime["stream_status"],
+            "source_type": cam_runtime["source_type"],
+            "source": cam_runtime["source"],
+            "loop": cam_runtime["loop"],
+            "fps": cam_runtime["fps"],
+            "frame_width": cam_runtime["frame_width"],
+            "frame_height": cam_runtime["frame_height"],
+            "cameras": [cam_runtime],
+        }
+
+
+class MultiCameraPipelineManager:
+    """Manages multiple VideoPipeline perspectives sharing one detector and fused logic."""
+
+    def __init__(
+        self,
+        detector: PersonDetector,
+        logic: RestaurantLogic,
+    ) -> None:
+        self.detector = detector
+        self.logic = logic
+        self.pipelines: dict[str, VideoPipeline] = {}
+
+        for cam in DEFAULT_CAMERAS:
+            cid = cam["camera_id"]
+            self.pipelines[cid] = VideoPipeline(
+                detector=self.detector,
+                tracker=PersonTracker(),
+                logic=self.logic,
+                camera_id=cid,
+                label=cam["label"],
+            )
+
+    def get_pipeline(self, camera_id: str = "cam1") -> VideoPipeline:
+        if camera_id not in self.pipelines:
+            raise KeyError(f"Unknown camera_id: {camera_id}")
+        return self.pipelines[camera_id]
+
+    def stop_all(self) -> None:
+        for pipe in self.pipelines.values():
+            pipe.stop()
+
+    def refresh_all_annotations(self) -> None:
+        for pipe in self.pipelines.values():
+            pipe.refresh_paused_annotation()
+
+    def auto_detect_tables(self, camera_id: str = "all") -> dict[str, Any]:
+        if camera_id != "all":
+            return self.get_pipeline(camera_id).auto_detect_tables()
+
+        detections_by_cam: dict[str, list[dict[str, Any]]] = {}
+        for cid, pipe in self.pipelines.items():
+            with pipe._lock:
+                has_active_source = pipe._has_real_frame or pipe.source is not None
+            if not has_active_source and cid != "cam1":
+                continue
+            frames = pipe.sample_frames(count=3)
+            if not frames:
+                continue
+            det_zones = self.detector.detect_table_zones(frames)
+            if det_zones:
+                detections_by_cam[cid] = det_zones
+
+        if not detections_by_cam:
+            return {
+                "zones": self.logic.get_zones("cam1"),
+                "detected_count": 0,
+                "message": "No dining tables detected automatically across perspectives.",
+            }
+
+        floor_cfg = self.logic.merge_multi_camera_detections(detections_by_cam)
+        self.refresh_all_annotations()
+        total = len(floor_cfg["master_tables"])
+        return {
+            "zones": self.logic.get_zones("cam1"),
+            "floor_config": floor_cfg,
+            "detected_count": total,
+            "message": f"Detected {total} canonical table(s) across {len(detections_by_cam)} perspective(s) with conflict-free global IDs.",
+        }
+
+    def get_full_state(self) -> dict[str, Any]:
+        logic_state = self.logic.get_state()
+        cam_runtimes = [pipe.get_camera_runtime() for pipe in self.pipelines.values()]
+        primary = next(
+            (c for c in cam_runtimes if c["stream_status"] == "running"),
+            cam_runtimes[0],
+        )
+        total_fps = round(
+            sum(c["fps"] for c in cam_runtimes if c["stream_status"] == "running"), 1
+        )
+        return {
+            **logic_state,
+            "stream_status": primary["stream_status"],
+            "source_type": primary["source_type"],
+            "source": primary["source"],
+            "loop": primary["loop"],
+            "fps": total_fps or primary["fps"],
+            "frame_width": primary["frame_width"],
+            "frame_height": primary["frame_height"],
+            "cameras": cam_runtimes,
+        }

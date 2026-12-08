@@ -48,6 +48,7 @@ pnpm-debug.log*
 *.sqlite3
 **/data/restaurant.db*
 **/data/zones.json
+**/data/floor_config.json
 *.mp4
 *.avi
 *.mov

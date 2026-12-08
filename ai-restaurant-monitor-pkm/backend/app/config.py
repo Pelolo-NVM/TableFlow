@@ -10,6 +10,12 @@ DATA_DIR: Path = BASE_DIR / "data"
 VIDEOS_DIR: Path = BASE_DIR / "videos"
 DB_PATH: Path = DATA_DIR / "restaurant.db"
 ZONES_PATH: Path = DATA_DIR / "zones.json"
+FLOOR_CONFIG_PATH: Path = DATA_DIR / "floor_config.json"
+
+DEFAULT_CAMERAS: list[dict[str, str]] = [
+    {"camera_id": "cam1", "label": "Perspective 1 (Main)"},
+    {"camera_id": "cam2", "label": "Perspective 2 (Side)"},
+]
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
@@ -20,31 +26,35 @@ os.environ.setdefault("YOLO_CONFIG_DIR", str(DATA_DIR / "ultralytics"))
 # Model & hardware configuration
 DEVICE_PREFERENCE: str = os.getenv("YOLO_DEVICE", "auto")
 
-# Detection & tracking thresholds (Section 5A)
+# Detection & tracking thresholds
 PERSON_CLASS_ID: int = 0
 CHAIR_CLASS_ID: int = 56
 TABLE_CLASS_ID: int = 60
 
-DETECTION_CONFIDENCE: float = 0.20
-DETECTION_IOU: float = 0.45
-DETECTION_IMGSZ_GPU: int = 960
-DETECTION_IMGSZ_CPU: int = 832
+DETECTION_CONFIDENCE: float = 0.18
+DETECTION_IOU: float = 0.60  # Higher IoU prevents NMS from suppressing adjacent seated diners
+DETECTION_IMGSZ_GPU: int = 736
+DETECTION_IMGSZ_CPU: int = 640
 
-TRACK_ACTIVATION_THRESH: float = 0.25
+TRACK_ACTIVATION_THRESH: float = 0.22
 TRACK_BUFFER: int = 45
 MINIMUM_MATCHING_THRESHOLD: float = 0.85
 TRACK_FRAME_RATE: int = 25
-PROCESS_EVERY_N_FRAMES: int = 2
+PROCESS_EVERY_N_FRAMES: int = 3
+STREAM_JPEG_QUALITY: int = 70
 
-# Deterministic State Machine thresholds (Section 5D)
+# Deterministic State Machine thresholds
 CUSTOMER_DWELL_SECONDS: float = 5.0
 CANDIDATE_FLICKER_GRACE_SECONDS: float = 1.0
+CUSTOMER_LONG_DWELL_LOCK_SECONDS: float = 15.0
 LEAVE_GRACE_SECONDS: float = 2.0
+OBSERVATION_MIN_AGE_SECONDS: float = 2.0
 
 WAITER_OBSERVATION_WINDOW: float = 120.0
 WAITER_MIN_UNIQUE_TABLES: int = 3
 WAITER_MIN_ZONE_DWELL_SECONDS: float = 1.5
 WAITER_SERVE_SECONDS: float = 3.0
+WAITER_VISIT_DEDUP_SECONDS: float = 12.0
 
 # Server & CORS configuration
 API_HOST: str = "127.0.0.1"

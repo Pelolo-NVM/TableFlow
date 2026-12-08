@@ -1,4 +1,4 @@
-"""FastAPI entry point, REST API endpoints, and MJPEG video stream."""
+"""FastAPI entry point, multi-perspective REST API, and MJPEG streams."""
 
 from __future__ import annotations
 
@@ -20,16 +20,18 @@ from .config import API_HOST, API_PORT, CORS_ORIGINS, DEFAULT_MODEL_NAME, VIDEOS
 from .db import DatabaseManager
 from .detector import PersonDetector
 from .logic import RestaurantLogic
-from .pipeline import VideoPipeline
+from .pipeline import MultiCameraPipelineManager
 from .schemas import (
     CleanTableResponse,
+    FloorConfigPayload,
     HealthResponse,
+    MatchZoneRequest,
     StreamControlResponse,
     StreamSourceRequest,
     SystemStateResponse,
+    TrackRoleRequest,
     ZonesPayload,
 )
-from .tracker import PersonTracker
 
 
 class AppContainer:
@@ -37,9 +39,8 @@ class AppContainer:
 
     db: DatabaseManager
     detector: PersonDetector
-    tracker: PersonTracker
     logic: RestaurantLogic
-    pipeline: VideoPipeline
+    manager: MultiCameraPipelineManager
     shutdown_event: threading.Event = threading.Event()
 
 
@@ -51,24 +52,22 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     container.shutdown_event.clear()
     container.db = DatabaseManager()
     container.detector = PersonDetector(model_name=DEFAULT_MODEL_NAME)
-    container.tracker = PersonTracker()
     container.logic = RestaurantLogic(db=container.db)
-    container.pipeline = VideoPipeline(
+    container.manager = MultiCameraPipelineManager(
         detector=container.detector,
-        tracker=container.tracker,
         logic=container.logic,
     )
     try:
         yield
     finally:
         container.shutdown_event.set()
-        container.pipeline.stop()
+        container.manager.stop_all()
         container.db.close()
 
 
 app = FastAPI(
-    title="AI Restaurant CCTV Monitoring & Floor Analytics",
-    version="1.0.0",
+    title="TableFlow PKM — Multi-Perspective AI Restaurant CCTV Monitor",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -81,34 +80,63 @@ app.add_middleware(
 )
 
 
+def _get_pipe(camera_id: str):
+    try:
+        return container.manager.get_pipeline(camera_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.get("/api/health", response_model=HealthResponse)
 def get_health() -> HealthResponse:
+    state = container.manager.get_full_state()
     return HealthResponse(
         status="ok",
         model=container.detector.model_name,
         device=container.detector.device,
-        stream_status=container.pipeline.status,
+        stream_status=state["stream_status"],
         zones_count=len(container.logic.tables),
+        cameras_count=len(container.manager.pipelines),
     )
 
 
+@app.get("/api/cameras")
+def list_cameras() -> dict[str, object]:
+    """List all configured camera perspectives and their live status."""
+    return {
+        "cameras": [
+            p.get_camera_runtime() for p in container.manager.pipelines.values()
+        ]
+    }
+
+
 @app.get("/api/stream/video")
-async def stream_video(request: Request) -> StreamingResponse:
-    """Live annotated MJPEG stream."""
+async def stream_video(
+    request: Request,
+    camera_id: str = Query(default="cam1"),
+) -> StreamingResponse:
+    """Live annotated MJPEG stream sending frames only when new JPEG seq arrives."""
+    pipe = _get_pipe(camera_id)
 
     async def frame_generator() -> AsyncGenerator[bytes, None]:
+        last_seq = -1
         while not container.shutdown_event.is_set():
             if await request.is_disconnected():
                 break
-            frame_bytes = container.pipeline.get_annotated_jpeg()
-            if frame_bytes:
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n"
-                    + frame_bytes
-                    + b"\r\n"
-                )
-            await asyncio.sleep(0.033)
+            seq = pipe.jpeg_seq
+            if seq != last_seq:
+                last_seq = seq
+                frame_bytes = pipe.get_annotated_jpeg()
+                if frame_bytes:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n"
+                        + frame_bytes
+                        + b"\r\n"
+                    )
+                await asyncio.sleep(0)
+            else:
+                await asyncio.sleep(0.005)
 
     return StreamingResponse(
         frame_generator(),
@@ -117,9 +145,10 @@ async def stream_video(request: Request) -> StreamingResponse:
 
 
 @app.get("/api/stream/snapshot")
-def get_snapshot() -> Response:
-    """Return latest unannotated raw JPEG frame for the Table Setup Editor."""
-    raw_bytes = container.pipeline.get_raw_jpeg()
+def get_snapshot(camera_id: str = Query(default="cam1")) -> Response:
+    """Return latest unannotated raw JPEG frame for a camera perspective."""
+    pipe = _get_pipe(camera_id)
+    raw_bytes = pipe.get_raw_jpeg()
     if not raw_bytes:
         raise HTTPException(status_code=503, detail="No frame available yet.")
     return Response(
@@ -131,21 +160,22 @@ def get_snapshot() -> Response:
 
 @app.post("/api/stream/source", response_model=StreamControlResponse)
 def control_stream_source(payload: StreamSourceRequest) -> StreamControlResponse:
-    """Start, pause, resume, or stop a local video file or RTSP stream."""
+    """Start, pause, resume, or stop a local video file or RTSP stream for a camera."""
+    pipe = _get_pipe(payload.camera_id)
     try:
         if payload.action == "start":
-            res = container.pipeline.start_source(
+            res = pipe.start_source(
                 source_type=payload.source_type,
                 source=payload.source,
                 loop=payload.loop,
             )
             return StreamControlResponse(**res)
         if payload.action == "pause":
-            return StreamControlResponse(**container.pipeline.pause())
+            return StreamControlResponse(**pipe.pause())
         if payload.action == "resume":
-            return StreamControlResponse(**container.pipeline.resume())
+            return StreamControlResponse(**pipe.resume())
         if payload.action == "stop":
-            return StreamControlResponse(**container.pipeline.stop())
+            return StreamControlResponse(**pipe.stop())
         raise HTTPException(status_code=400, detail=f"Unknown action: {payload.action}")
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -189,30 +219,90 @@ async def upload_local_video(file: UploadFile = File(...)) -> dict[str, object]:
 
 @app.get("/api/state", response_model=SystemStateResponse)
 def get_state() -> SystemStateResponse:
-    """Return real-time status, live timers, waiter visits, and FPS."""
-    return SystemStateResponse(**container.pipeline.get_full_state())
+    """Return fused multi-perspective real-time state across all tables and cameras."""
+    return SystemStateResponse(**container.manager.get_full_state())
 
 
 @app.get("/api/zones", response_model=ZonesPayload)
-def get_zones() -> ZonesPayload:
-    """Return normalized [0.0, 1.0] table polygon zones."""
-    return ZonesPayload(zones=container.logic.get_zones())
+def get_zones(camera_id: str = Query(default="cam1")) -> ZonesPayload:
+    """Return normalized [0.0, 1.0] table polygon zones for a camera perspective."""
+    _get_pipe(camera_id)
+    return ZonesPayload(
+        camera_id=camera_id,
+        zones=container.logic.get_zones(camera_id=camera_id),
+    )
 
 
 @app.put("/api/zones", response_model=ZonesPayload)
 def update_zones(payload: ZonesPayload) -> ZonesPayload:
-    """Save normalized table zones to zones.json and hot-reload logic.py."""
+    """Save normalized table zones for a camera perspective and hot-reload logic."""
+    _get_pipe(payload.camera_id)
     saved = container.logic.save_zones_to_disk(
-        [z.model_dump() for z in payload.zones]
+        [z.model_dump() for z in payload.zones],
+        camera_id=payload.camera_id,
     )
-    container.pipeline.refresh_paused_annotation()
-    return ZonesPayload(zones=saved)
+    container.manager.refresh_all_annotations()
+    return ZonesPayload(camera_id=payload.camera_id, zones=saved)
+
+
+@app.get("/api/floor", response_model=FloorConfigPayload)
+def get_floor_config() -> FloorConfigPayload:
+    """Return canonical master tables, camera bindings, and 2D homography calibrations."""
+    return FloorConfigPayload(**container.logic.get_floor_config())
+
+
+@app.put("/api/floor", response_model=FloorConfigPayload)
+def update_floor_config(payload: FloorConfigPayload) -> FloorConfigPayload:
+    """Persist full multi-perspective floor configuration and reload all cameras."""
+    saved = container.logic.save_floor_config_to_disk(payload.model_dump())
+    container.manager.refresh_all_annotations()
+    return FloorConfigPayload(**saved)
+
+
+@app.post("/api/floor/match-zone")
+def match_zone_via_homography(payload: MatchZoneRequest) -> dict[str, object]:
+    """Match a camera polygon to an existing canonical global table via 2D homography."""
+    _get_pipe(payload.camera_id)
+    return container.logic.match_zone_to_master_table(
+        camera_id=payload.camera_id,
+        camera_points=payload.points,
+    )
 
 
 @app.post("/api/zones/auto-detect")
-def auto_detect_zones() -> dict[str, object]:
-    """Automatically detect dining table zones from the active frame or first local video."""
-    return container.pipeline.auto_detect_tables()
+def auto_detect_zones(camera_id: str = Query(default="cam1")) -> dict[str, object]:
+    """Auto-detect tables on one or all perspectives with conflict-free global IDs."""
+    if camera_id != "all":
+        _get_pipe(camera_id)
+    return container.manager.auto_detect_tables(camera_id=camera_id)
+
+
+@app.get("/api/zones/people-points")
+def get_detected_people_points(
+    camera_id: str = Query(default="cam1"),
+) -> dict[str, object]:
+    """Return normalized person centroids on the snapshot frame for Table Setup."""
+    pipe = _get_pipe(camera_id)
+    return {
+        "camera_id": camera_id,
+        "points": pipe.get_detected_people_points(),
+    }
+
+
+@app.post("/api/tracks/role")
+def override_track_role(payload: TrackRoleRequest) -> dict[str, object]:
+    """Manually override an active track's role between customer and waiter."""
+    _get_pipe(payload.camera_id)
+    try:
+        res = container.logic.set_track_role(
+            camera_id=payload.camera_id,
+            track_id=payload.track_id,
+            role=payload.role,
+        )
+        container.manager.refresh_all_annotations()
+        return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/tables/{table_id}/clean", response_model=CleanTableResponse)
@@ -220,7 +310,7 @@ def confirm_table_cleaned(table_id: str) -> CleanTableResponse:
     """Confirm a table has been cleaned (NEEDS_CLEANING -> AVAILABLE)."""
     try:
         result = container.logic.confirm_cleaned(table_id)
-        container.pipeline.refresh_paused_annotation()
+        container.manager.refresh_all_annotations()
         return CleanTableResponse(**result)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

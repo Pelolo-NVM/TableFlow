@@ -1,8 +1,9 @@
-"""YOLO person detector and automatic restaurant table zone detector."""
+"""YOLO person detector (FP16 CUDA) and overlap-free table zone suggestion."""
 
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any
 
 import numpy as np
@@ -20,10 +21,14 @@ from .config import (
     TABLE_CLASS_ID,
     resolve_device,
 )
+from .geometry import suggest_table_outlines
 from ultralytics import YOLO
 
 
-def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+def _box_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
     ix1 = max(a[0], b[0])
     iy1 = max(a[1], b[1])
     ix2 = min(a[2], b[2])
@@ -39,7 +44,7 @@ def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float,
 
 
 class PersonDetector:
-    """Wrapper around Ultralytics YOLO for person detection and table zone discovery."""
+    """Wrapper around Ultralytics YOLO with GPU FP16 acceleration and table discovery."""
 
     def __init__(
         self,
@@ -52,23 +57,31 @@ class PersonDetector:
         self.model_name = model_name or DEFAULT_MODEL_NAME
         self.confidence = confidence
         self.iou = iou
+        self._precision: dict[str, Any] = {"quantize": 16} if self.device == "cuda" else {}
         self.imgsz = DETECTION_IMGSZ_GPU if self.device == "cuda" else DETECTION_IMGSZ_CPU
+        self._infer_lock = threading.Lock()
         self.model = YOLO(self.model_name)
+
+        # Warm up model once on init at real 16:9 HD shape so first live frame doesn't stall
+        dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
+        self.detect(dummy)
 
     def detect(self, frame: np.ndarray) -> sv.Detections:
         """Run person-only detection on a BGR frame and return sv.Detections."""
         if frame is None or frame.size == 0:
             return sv.Detections.empty()
 
-        results = self.model.predict(
-            source=frame,
-            conf=self.confidence,
-            iou=self.iou,
-            imgsz=self.imgsz,
-            classes=[PERSON_CLASS_ID],
-            device=self.device,
-            verbose=False,
-        )
+        with self._infer_lock:
+            results = self.model.predict(
+                source=frame,
+                conf=self.confidence,
+                iou=self.iou,
+                imgsz=self.imgsz,
+                classes=[PERSON_CLASS_ID],
+                device=self.device,
+                verbose=False,
+                **self._precision,
+            )
         if not results:
             return sv.Detections.empty()
 
@@ -77,99 +90,133 @@ class PersonDetector:
             return sv.Detections.empty()
 
         if detections.class_id is not None:
-            person_mask = detections.class_id == PERSON_CLASS_ID
-            detections = detections[person_mask]
+            detections = detections[detections.class_id == PERSON_CLASS_ID]
 
         if len(detections) == 0:
             return sv.Detections.empty()
 
         return detections
 
+    def detect_people_points(self, frame: np.ndarray) -> list[list[float]]:
+        """Return normalized [[x, y], ...] geometric centroids of detected people in a frame."""
+        dets = self.detect(frame)
+        if len(dets) == 0:
+            return []
+        h, w = frame.shape[:2]
+        if w <= 0 or h <= 0:
+            return []
+        points: list[list[float]] = []
+        for box in dets.xyxy:
+            cx = ((float(box[0]) + float(box[2])) / 2.0) / w
+            cy = ((float(box[1]) + float(box[3])) / 2.0) / h
+            points.append(
+                [
+                    round(min(max(cx, 0.0), 1.0), 6),
+                    round(min(max(cy, 0.0), 1.0), 6),
+                ]
+            )
+        return points
+
     def detect_table_zones(self, frames: list[np.ndarray]) -> list[dict[str, Any]]:
-        """Automatically infer normalized table polygons using dining tables & chair clusters."""
+        """Infer non-overlapping normalized table polygons using tables, chairs, and people."""
         valid_frames = [f for f in frames if f is not None and f.size > 0]
         if not valid_frames:
             return []
 
-        raw_tables: list[tuple[float, float, float, float, float]] = []
-        raw_chairs: list[tuple[float, float, float, float]] = []
+        ref_h, ref_w = valid_frames[0].shape[:2]
+        if ref_w <= 0 or ref_h <= 0:
+            return []
+
+        table_boxes_px: list[list[float]] = []
+        table_scores: list[float] = []
+        chair_boxes_px: list[list[float]] = []
+        people_points_px: list[list[float]] = []
 
         for frame in valid_frames:
             h, w = frame.shape[:2]
             if w <= 0 or h <= 0:
                 continue
+            sx, sy = ref_w / w, ref_h / h
 
-            res_t = self.model.predict(
-                source=frame,
-                conf=0.10,
-                iou=0.45,
-                imgsz=max(self.imgsz, 960),
-                classes=[TABLE_CLASS_ID],
-                device=self.device,
-                verbose=False,
+            with self._infer_lock:
+                res = self.model.predict(
+                    source=frame,
+                    conf=0.10,
+                    iou=0.50,
+                    imgsz=max(self.imgsz, 960),
+                    classes=[PERSON_CLASS_ID, CHAIR_CLASS_ID, TABLE_CLASS_ID],
+                    device=self.device,
+                    verbose=False,
+                    **self._precision,
+                )
+            if not res or res[0].boxes is None:
+                continue
+
+            for box in res[0].boxes:
+                cls_id = int(box.cls[0])
+                conf = float(box.conf[0])
+                x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
+                nx1, ny1, nx2, ny2 = x1 / w, y1 / h, x2 / w, y2 / h
+                area = (nx2 - nx1) * (ny2 - ny1)
+
+                if cls_id == TABLE_CLASS_ID and conf >= 0.10 and 0.002 <= area <= 0.14:
+                    table_boxes_px.append([x1 * sx, y1 * sy, x2 * sx, y2 * sy])
+                    table_scores.append(conf)
+                elif cls_id == CHAIR_CLASS_ID and conf >= 0.18 and 0.0008 <= area <= 0.12:
+                    chair_boxes_px.append([x1 * sx, y1 * sy, x2 * sx, y2 * sy])
+                elif cls_id == PERSON_CLASS_ID and conf >= self.confidence:
+                    people_points_px.append(
+                        [((x1 + x2) / 2.0) * sx, ((y1 + y2) / 2.0) * sy]
+                    )
+
+        # 1. Grow detected tables to cover nearby chairs & seated people, and separate overlaps
+        outlines_px = suggest_table_outlines(
+            table_boxes=np.array(table_boxes_px, dtype=float)
+            if table_boxes_px
+            else np.empty((0, 4)),
+            table_scores=np.array(table_scores, dtype=float)
+            if table_scores
+            else np.empty((0,)),
+            chair_boxes=np.array(chair_boxes_px, dtype=float)
+            if chair_boxes_px
+            else np.empty((0, 4)),
+            people_points=np.array(people_points_px, dtype=float)
+            if people_points_px
+            else np.empty((0, 2)),
+            frame_size=(ref_w, ref_h),
+        )
+
+        merged_norm: list[tuple[float, float, float, float]] = []
+        for poly in outlines_px:
+            xs = [pt[0] / ref_w for pt in poly]
+            ys = [pt[1] / ref_h for pt in poly]
+            merged_norm.append(
+                (
+                    max(0.01, min(xs)),
+                    max(0.01, min(ys)),
+                    min(0.99, max(xs)),
+                    min(0.99, max(ys)),
+                )
             )
-            if res_t and res_t[0].boxes is not None:
-                for box in res_t[0].boxes:
-                    x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
-                    conf = float(box.conf[0])
-                    nx1, ny1, nx2, ny2 = x1 / w, y1 / h, x2 / w, y2 / h
-                    area = (nx2 - nx1) * (ny2 - ny1)
-                    if 0.002 <= area <= 0.14:
-                        raw_tables.append((nx1, ny1, nx2, ny2, conf))
 
-            res_c = self.model.predict(
-                source=frame,
-                conf=0.16,
-                iou=0.45,
-                imgsz=max(self.imgsz, 960),
-                classes=[CHAIR_CLASS_ID],
-                device=self.device,
-                verbose=False,
-            )
-            if res_c and res_c[0].boxes is not None:
-                for box in res_c[0].boxes:
-                    x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
-                    nx1, ny1, nx2, ny2 = x1 / w, y1 / h, x2 / w, y2 / h
-                    area = (nx2 - nx1) * (ny2 - ny1)
-                    if 0.0008 <= area <= 0.12:
-                        raw_chairs.append((nx1, ny1, nx2, ny2))
-
-        # 1. Deduplicate direct dining-table boxes (sorted by confidence desc)
-        raw_tables.sort(key=lambda item: item[4], reverse=True)
-        merged_boxes: list[tuple[float, float, float, float]] = []
-        for x1, y1, x2, y2, _conf in raw_tables:
-            # Expand tabletop box outward to include surrounding seating chairs
-            bw = x2 - x1
-            bh = y2 - y1
-            padded = (
-                max(0.01, x1 - 0.24 * bw),
-                max(0.01, y1 - 0.20 * bh),
-                min(0.99, x2 + 0.24 * bw),
-                min(0.99, y2 + 0.20 * bh),
-            )
-            if all(_box_iou(padded, existing) < 0.25 for existing in merged_boxes):
-                merged_boxes.append(padded)
-
-        # 2. Cluster uncovered chairs into additional table zones
+        # 2. Cluster uncovered chairs into additional table zones if dining_table was missed
         uncovered_chairs: list[tuple[float, float, float, float]] = []
-        for cbox in raw_chairs:
-            ccx = (cbox[0] + cbox[2]) / 2.0
-            ccy = (cbox[1] + cbox[3]) / 2.0
-            inside_existing = any(
+        for cx1, cy1, cx2, cy2 in chair_boxes_px:
+            nx1, ny1, nx2, ny2 = cx1 / ref_w, cy1 / ref_h, cx2 / ref_w, cy2 / ref_h
+            ccx, ccy = (nx1 + nx2) / 2.0, (ny1 + ny2) / 2.0
+            if not any(
                 ex[0] <= ccx <= ex[2] and ex[1] <= ccy <= ex[3]
-                for ex in merged_boxes
-            )
-            if not inside_existing:
-                uncovered_chairs.append(cbox)
+                for ex in merged_norm
+            ):
+                uncovered_chairs.append((nx1, ny1, nx2, ny2))
 
-        # Connected-components clustering on uncovered chairs within normalized radius
         visited = [False] * len(uncovered_chairs)
         for i in range(len(uncovered_chairs)):
             if visited[i]:
                 continue
             queue = [i]
             visited[i] = True
-            cluster_indices = [i]
+            cluster = [i]
             while queue:
                 curr = queue.pop()
                 cx1 = (uncovered_chairs[curr][0] + uncovered_chairs[curr][2]) / 2.0
@@ -182,34 +229,36 @@ class PersonDetector:
                     if math.hypot(cx1 - cx2, cy1 - cy2) <= 0.13:
                         visited[j] = True
                         queue.append(j)
-                        cluster_indices.append(j)
+                        cluster.append(j)
 
-            # A cluster of >= 2 chairs indicates a table seating group
-            if len(cluster_indices) >= 2:
-                xs1 = [uncovered_chairs[k][0] for k in cluster_indices]
-                ys1 = [uncovered_chairs[k][1] for k in cluster_indices]
-                xs2 = [uncovered_chairs[k][2] for k in cluster_indices]
-                ys2 = [uncovered_chairs[k][3] for k in cluster_indices]
-                bx1 = max(0.01, min(xs1) - 0.025)
-                by1 = max(0.01, min(ys1) - 0.025)
-                bx2 = min(0.99, max(xs2) + 0.025)
-                by2 = min(0.99, max(ys2) + 0.025)
-                candidate = (bx1, by1, bx2, by2)
-                area = (bx2 - bx1) * (by2 - by1)
-                if area <= 0.25 and all(
-                    _box_iou(candidate, existing) < 0.35 for existing in merged_boxes
+            if len(cluster) >= 2:
+                xs1 = [uncovered_chairs[k][0] for k in cluster]
+                ys1 = [uncovered_chairs[k][1] for k in cluster]
+                xs2 = [uncovered_chairs[k][2] for k in cluster]
+                ys2 = [uncovered_chairs[k][3] for k in cluster]
+                candidate = (
+                    max(0.01, min(xs1) - 0.02),
+                    max(0.01, min(ys1) - 0.02),
+                    min(0.99, max(xs2) + 0.02),
+                    min(0.99, max(ys2) + 0.02),
+                )
+                area = (candidate[2] - candidate[0]) * (candidate[3] - candidate[1])
+                if area <= 0.20 and all(
+                    _box_iou(candidate, ex) < 0.25 for ex in merged_norm
                 ):
-                    merged_boxes.append(candidate)
+                    merged_norm.append(candidate)
 
-        # Sort detected tables cleanly: top-to-bottom bands, then left-to-right
-        merged_boxes.sort(key=lambda b: (round(((b[1] + b[3]) / 2.0) * 4) / 4.0, (b[0] + b[2]) / 2.0))
+        merged_norm.sort(
+            key=lambda b: (round(((b[1] + b[3]) / 2.0) * 4) / 4.0, (b[0] + b[2]) / 2.0)
+        )
 
         zones: list[dict[str, Any]] = []
-        for idx, (x1, y1, x2, y2) in enumerate(merged_boxes, start=1):
+        for idx, (x1, y1, x2, y2) in enumerate(merged_norm, start=1):
             zones.append(
                 {
                     "id": f"T{idx}",
                     "name": f"Table {idx}",
+                    "kind": "table",
                     "capacity": 4,
                     "points": [
                         [round(x1, 6), round(y1, 6)],

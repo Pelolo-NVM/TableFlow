@@ -2,12 +2,58 @@ export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8001";
 
 export type TableStatus = "AVAILABLE" | "OCCUPIED" | "NEEDS_CLEANING";
+export type ZoneKind = "table" | "service";
 
 export interface TableZone {
   id: string;
   name: string;
+  kind?: ZoneKind;
   capacity: number;
   points: [number, number][];
+}
+
+export interface MasterTable {
+  id: string;
+  name: string;
+  kind?: ZoneKind;
+  capacity: number;
+  floor_points: [number, number][];
+}
+
+export interface PerspectiveZoneBinding {
+  table_id: string;
+  points: [number, number][];
+}
+
+export interface CameraCalibration {
+  camera_points: [number, number][];
+  floor_points: [number, number][];
+}
+
+export interface PerspectiveConfig {
+  camera_id: string;
+  label: string;
+  calibration: CameraCalibration;
+  zones: PerspectiveZoneBinding[];
+}
+
+export interface FloorConfig {
+  master_tables: MasterTable[];
+  perspectives: PerspectiveConfig[];
+}
+
+export interface CameraRuntime {
+  camera_id: string;
+  label: string;
+  stream_status: "running" | "paused" | "stopped" | "error";
+  source_type: string | null;
+  source: string | null;
+  loop: boolean;
+  fps: number;
+  frame_width: number;
+  frame_height: number;
+  calibrated: boolean;
+  zone_count: number;
 }
 
 export interface TableState {
@@ -17,12 +63,23 @@ export interface TableState {
   status: TableStatus;
   occupant_count: number;
   occupant_track_ids: number[];
+  observed_by_cameras: string[];
+  floor_points: [number, number][];
   current_session_seconds: number;
   total_completed_seconds: number;
   live_occupied_seconds: number;
   waiter_visits: number;
   marked_dirty_at: number | null;
   last_cleaned_at: number | null;
+}
+
+export interface TrackSummary {
+  camera_id: string;
+  track_id: number;
+  role: "observing" | "customer" | "waiter";
+  state: string;
+  table_id: string | null;
+  manual_override: boolean;
 }
 
 export interface SystemState {
@@ -37,6 +94,8 @@ export interface SystemState {
   active_customers: number;
   active_waiters: number;
   total_tracks: number;
+  cameras: CameraRuntime[];
+  active_tracks?: TrackSummary[];
   tables: TableState[];
 }
 
@@ -46,6 +105,7 @@ export interface HealthInfo {
   device: string;
   stream_status: string;
   zones_count: number;
+  cameras_count: number;
 }
 
 export interface VideoFileInfo {
@@ -114,6 +174,15 @@ export interface AnalyticsResponse {
   recent_cleanings: CleaningLogRecord[];
 }
 
+export interface MatchZoneResult {
+  matched: boolean;
+  table_id: string | null;
+  table_name: string | null;
+  score: number;
+  floor_points: [number, number][];
+  message: string;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
@@ -139,19 +208,52 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 export const apiClient = {
   getHealth: () => requestJson<HealthInfo>("/api/health"),
   getState: () => requestJson<SystemState>("/api/state"),
-  getZones: () => requestJson<{ zones: TableZone[] }>("/api/zones"),
-  saveZones: (zones: TableZone[]) =>
-    requestJson<{ zones: TableZone[] }>("/api/zones", {
+  getCameras: () => requestJson<{ cameras: CameraRuntime[] }>("/api/cameras"),
+  getZones: (cameraId = "cam1") =>
+    requestJson<{ camera_id: string; zones: TableZone[] }>(
+      `/api/zones?camera_id=${encodeURIComponent(cameraId)}`
+    ),
+  saveZones: (zones: TableZone[], cameraId = "cam1") =>
+    requestJson<{ camera_id: string; zones: TableZone[] }>("/api/zones", {
       method: "PUT",
-      body: JSON.stringify({ zones }),
+      body: JSON.stringify({ camera_id: cameraId, zones }),
     }),
-  autoDetectZones: () =>
-    requestJson<{ zones: TableZone[]; detected_count: number; message: string }>(
-      "/api/zones/auto-detect",
-      { method: "POST" }
+  getFloorConfig: () => requestJson<FloorConfig>("/api/floor"),
+  saveFloorConfig: (payload: FloorConfig) =>
+    requestJson<FloorConfig>("/api/floor", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  matchZoneViaHomography: (cameraId: string, points: [number, number][]) =>
+    requestJson<MatchZoneResult>("/api/floor/match-zone", {
+      method: "POST",
+      body: JSON.stringify({ camera_id: cameraId, points }),
+    }),
+  autoDetectZones: (cameraId = "cam1") =>
+    requestJson<{
+      zones: TableZone[];
+      floor_config?: FloorConfig;
+      detected_count: number;
+      message: string;
+    }>(`/api/zones/auto-detect?camera_id=${encodeURIComponent(cameraId)}`, {
+      method: "POST",
+    }),
+  getPeoplePoints: (cameraId = "cam1") =>
+    requestJson<{ camera_id: string; points: [number, number][] }>(
+      `/api/zones/people-points?camera_id=${encodeURIComponent(cameraId)}`
+    ),
+  setTrackRole: (cameraId: string, trackId: number, role: "customer" | "waiter") =>
+    requestJson<{ ok: boolean; camera_id: string; track_id: number; role: string }>(
+      "/api/tracks/role",
+      {
+        method: "POST",
+        body: JSON.stringify({ camera_id: cameraId, track_id: trackId, role }),
+      }
     ),
   getVideos: () => requestJson<{ videos: VideoFileInfo[] }>("/api/videos"),
-  uploadVideo: async (file: File): Promise<{ ok: boolean; name: string; size_mb: number }> => {
+  uploadVideo: async (
+    file: File
+  ): Promise<{ ok: boolean; name: string; size_mb: number }> => {
     const formData = new FormData();
     formData.append("file", file);
     const res = await fetch(`${API_BASE_URL}/api/videos/upload`, {
@@ -164,6 +266,7 @@ export const apiClient = {
     return res.json();
   },
   controlStream: (payload: {
+    camera_id?: string;
     source_type?: "file" | "rtsp";
     source?: string | null;
     action: "start" | "pause" | "resume" | "stop";
@@ -171,6 +274,7 @@ export const apiClient = {
   }) =>
     requestJson<{
       ok: boolean;
+      camera_id: string;
       status: string;
       source_type: string | null;
       source: string | null;
@@ -192,8 +296,12 @@ export const apiClient = {
       method: "POST",
     }),
   getAnalytics: () => requestJson<AnalyticsResponse>("/api/analytics"),
-  getVideoStreamUrl: () => `${API_BASE_URL}/api/stream/video`,
-  getSnapshotUrl: () => `${API_BASE_URL}/api/stream/snapshot?t=${Date.now()}`,
+  getVideoStreamUrl: (cameraId = "cam1") =>
+    `${API_BASE_URL}/api/stream/video?camera_id=${encodeURIComponent(cameraId)}`,
+  getSnapshotUrl: (cameraId = "cam1") =>
+    `${API_BASE_URL}/api/stream/snapshot?camera_id=${encodeURIComponent(
+      cameraId
+    )}&t=${Date.now()}`,
   getExportUrl: (format: "csv" | "json") =>
     `${API_BASE_URL}/api/analytics/export?format=${format}`,
 };
